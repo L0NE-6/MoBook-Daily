@@ -1,0 +1,38 @@
+name: 🖋️ MoBook Daily
+
+on:
+  schedule:
+    # 北京时间 08:13（GitHub cron 用 UTC，北京时间 = UTC+8）
+    # 避开整点高峰；GitHub schedule 仍可能延迟，不能保证准点。
+    - cron: "13 0 * * *"
+  workflow_dispatch:          # 支持手动触发
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobook
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai   # runner 默认 UTC：不加会把日志时间算错
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install requests
+
+      - name: Run MoBook Daily
+        env:
+          MOBOOK_TOKENS: ${{ secrets.MOBOOK_TOKENS }}
+        run: python mobook_daily.py
