@@ -495,7 +495,7 @@ class ReportAndCliTests(unittest.TestCase):
                 code = md.main(["--json"], session=session)
         self.assertEqual(0, code)
         data = json.loads(out.getvalue())
-        self.assertEqual("1.0.0", data["version"])
+        self.assertEqual(md.VERSION, data["version"])
         self.assertEqual("run", data["mode"])
         self.assertEqual(1, len(data["accounts"]))
         self.assertEqual("already", data["accounts"][0]["outcome"])
