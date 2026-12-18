@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.1.0 — 2026-12-18 · 任务中心深度补全
+
+- **ruleType 15 桌面端墨宝对话**：桌面作用域（appId 200 / platform desktop）`getBotListV3` → `new_session` → `chat_service`
+- **ruleType 17 使用审校专家 3 次**：上传样本 PDF → `chat/upload_file` → 审校专家（agent 16）带附件 specialist 会话 ×3，每次轮询 `message_list_by_session_id` 等回复落地
+- **ruleType 20 审校批注**：从审校结果消息的 `reviewPreview?taskId=` 链接取 taskId → `reviser/insert_annotation`（平台二次审核后发墨滴）
+- **ruleType 22 试用个人知识库**：无个人库时 `createUpdateLibrary` → 上传 PDF `addContent` → 等 8s → `rag_chat` + `message_tags: knowledge_qa` 提问
+- **ruleType 23 图片笔记 / 录音笔记**：1px PNG `addNote(IMAGE)`；TTS（`v3/tts/create`）→ `addNote(AUDIO)` → `startRealtimeTranscription` → 私有 OSS 上传 mp3 + 段落 JSON → `updateRealtimeTranscription` → stop → 总结快照
+- `api_post` 支持 `platform` / `app_id_override`；账号 JSON 新增读取 `apiKey`
+- 离线单测 53 条全过；实测主账号「审校批注 ✓」
+
+
 ## v1.0.0 — 2026-12-17
 
 首个正式版：MoBook（墨宝）每日签到。

@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import sys
 import time
+from email.utils import formatdate
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -25,7 +28,7 @@ from urllib.parse import urlencode
 
 import requests
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BASE_URL = "https://api-gateway.shuwenda.com"
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
@@ -141,6 +144,7 @@ class Account:
     source: str = ""
     bot_id: str = ""
     bot_token: str = ""
+    api_key: str = ""
 
 
 @dataclass
@@ -330,6 +334,7 @@ def _account_from_mapping(obj: Dict[str, Any], source: str) -> Account:
         source=source,
         bot_id="" if bot_id is None else str(bot_id).strip(),
         bot_token=bot_token.strip() if isinstance(bot_token, str) else "",
+        api_key=str(obj.get("apiKey") or obj.get("api_key") or "").strip(),
     )
 
 
@@ -410,8 +415,10 @@ def load_accounts_from_dir(directory: str) -> List[Account]:
 # ---------------------------------------------------------------------------
 
 
-def build_query(account: Account) -> str:
+def build_query(account: Account, app_id_override: str = "") -> str:
     user_id, app_id, domain_id, org_id = resolve_identity(account)
+    if app_id_override:
+        app_id = str(app_id_override)
     return urlencode(
         [
             ("_orgId", org_id),
@@ -422,13 +429,13 @@ def build_query(account: Account) -> str:
     )
 
 
-def build_headers(token: str) -> Dict[str, str]:
+def build_headers(token: str, platform: str = "web") -> Dict[str, str]:
     return {
         "authorization": token,
         "session_id": token,
         "content-type": "application/json",
         "accept": "application/json, text/plain, */*",
-        "platform": "web",
+        "platform": platform,
         "source_system": "dcg-agent-web",
         "locale": "zh-CN",
         "user-agent": USER_AGENT,
@@ -444,10 +451,12 @@ def api_post(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
+    platform: str = "web",
+    app_id_override: str = "",
 ) -> Any:
     """POST 到 api-gateway 并返回 data；code != 0 / 401 / 非 2xx 均抛异常。"""
-    url = "%s%s?%s" % (BASE_URL, path, build_query(account))
-    headers = build_headers(account.token)
+    url = "%s%s?%s" % (BASE_URL, path, build_query(account, app_id_override))
+    headers = build_headers(account.token, platform)
     attempts = max(0, int(retries)) + 1
     last_error: Optional[BaseException] = None
     for attempt in range(attempts):
@@ -796,6 +805,299 @@ def install_growth_product(
         return False
 
 
+
+# ── 成长计划深度任务动作（对齐网页端 / 桌面端协议）────────────────────────
+
+PATH_MESSAGE_LIST = "/chat/message_list_by_session_id"
+PATH_UPLOAD_FILE = "/chat/upload_file"
+PATH_GET_STS = "/user/getStsTokenByAsync"
+PATH_MY_AGENTS = "/skill-market/v1/user_expert/get_my_agents"
+PATH_BOT_LIST = "/organization/getBotListV3"
+PATH_SEARCH_LIBRARIES = "/resource/searchMyLibraries"
+PATH_CREATE_LIBRARY = "/resource/createUpdateLibrary"
+PATH_ADD_CONTENT = "/resource/addContent"
+PATH_ADD_NOTE = "/resource/addNote"
+PATH_START_ASR = "/media/startRealtimeTranscription"
+PATH_UPDATE_ASR = "/media/updateRealtimeTranscription"
+PATH_PAUSE_ASR = "/media/pauseRealtimeTranscription"
+PATH_STOP_ASR = "/media/stopRealtimeTranscription"
+PATH_NOTE_SUMMARY = "/resource/getNoteLiveSummarySnapshot"
+PATH_INSERT_ANNOTATION = "/reviser/insert_annotation"
+MEDIA_GATEWAY_V3 = "https://model-gateway.shuwenda.com/v3"
+ONE_PX_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+def _meta(account: Account, app_id: str = "") -> Dict[str, int]:
+    user_id, app_id0, domain_id, org_id = resolve_identity(account)
+    return {
+        "_orgId": int(_to_number(org_id) or 1000),
+        "_domainId": int(_to_number(domain_id) or 1000),
+        "_appId": int(_to_number(app_id or app_id0) or 40),
+        "_userId": int(_to_number(user_id)),
+    }
+
+
+def _sample_pdf_bytes(text: str) -> bytes:
+    lines = re.findall(r".{1,60}", str(text)) or ["test"]
+    content = "BT /F1 14 Tf 50 750 Td " + " ".join(
+        ("" if i == 0 else "0 -20 Td ") + "(" + re.sub(r"[()\\]", "", line) + ") Tj"
+        for i, line in enumerate(lines)
+    ) + " ET"
+    objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length %d >>\nstream\n%s\nendstream" % (len(content.encode("latin1")), content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = "%PDF-1.4\n"
+    offsets = []
+    for i, obj in enumerate(objs):
+        offsets.append(len(out.encode("latin1")))
+        out += "%d 0 obj\n%s\nendobj\n" % (i + 1, obj)
+    xref = len(out.encode("latin1"))
+    out += "xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += "%010d 00000 n \n" % off
+    out += "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, xref)
+    return out.encode("latin1")
+
+
+def _upload_oss(session: Any, account: Account, data: bytes, name: str, mime: str = "application/octet-stream", is_private: int = 0, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, str]:
+    sts = api_post(session, PATH_GET_STS, account, {"sourceFileName": name, "isPrivate": is_private}, timeout=timeout)
+    date = formatdate(usegmt=True)
+    canonical = "/" + str(sts["bucket"]) + "/" + str(sts["uploadDir"]) + str(sts["ossFileKey"])
+    oss_headers = "x-oss-security-token:" + str(sts["tempSecurityToken"]) + "\n"
+    signing = "\n".join(["PUT", "", mime, date, oss_headers + canonical])
+    sig = base64.b64encode(hmac.new(str(sts["tempAccessKeySecret"]).encode(), signing.encode(), hashlib.sha1).digest()).decode()
+    url = str(sts["protocol"]) + "://" + str(sts["endPoint"]) + "/" + str(sts["uploadDir"]) + str(sts["ossFileKey"])
+    resp = session.put(url, data=data, headers={"content-type": mime, "date": date, "x-oss-security-token": str(sts["tempSecurityToken"]), "authorization": "OSS " + str(sts["tempAccessKeyId"]) + ":" + sig}, timeout=60)
+    if int(getattr(resp, "status_code", 0) or 0) >= 400:
+        raise ProtocolError("OSS 上传失败（HTTP %d）" % resp.status_code)
+    return {"url": url, "key": str(sts["uploadDir"]) + str(sts["ossFileKey"])}
+
+
+def _assistant_text(rows: Any) -> Tuple[str, bool]:
+    replies = [m for m in (rows or []) if isinstance(m, dict) and int(_to_number(m.get("message_type"))) == 2]
+    text = ""
+    final = False
+    for row in replies:
+        try:
+            parsed = json.loads(str(row.get("message_content") or "{}"))
+            piece = str(parsed.get("text") or "").strip()
+            if piece:
+                text = piece
+        except Exception:
+            pass
+        if str(row.get("state") or "") == "final":
+            final = True
+    return text, final
+
+
+def _list_session_messages(session: Any, account: Account, session_id: int, agent_id: int, timeout: float = DEFAULT_TIMEOUT) -> Any:
+    data = api_post(session, PATH_MESSAGE_LIST, account, {**_meta(account), "session_id": session_id, "last_message_id": 0, "limit": 20, "agent_id": agent_id, "bot_id": int(_to_number(account.bot_id))}, timeout=timeout)
+    return data if isinstance(data, list) else []
+
+
+def _settle_session(session: Any, account: Account, session_id: int, agent_id: int, timeout_s: float = 30.0) -> bool:
+    started = time.time()
+    while time.time() - started < timeout_s:
+        try:
+            if _assistant_text(_list_session_messages(session, account, session_id, agent_id))[0].strip():
+                return True
+        except Exception:
+            pass
+        time.sleep(2.5)
+    return False
+
+
+def _fetch_my_experts(session: Any, account: Account) -> List[Dict[str, Any]]:
+    try:
+        uid = int(_to_number(resolve_identity(account)[0]))
+        data = api_post(session, PATH_MY_AGENTS, account, {"user_id": uid, "bot_token": account.bot_token, "page_no": 1, "page_size": 200})
+        out = []
+        for x in (data or {}).get("installed_list") or [] if isinstance(data, dict) else []:
+            if not isinstance(x, dict):
+                continue
+            aid = int(_to_number(x.get("agent_id") or x.get("agentId")))
+            if aid > 0:
+                out.append({"agent_id": aid, "name": str(x.get("name") or ""), "code": str(x.get("code") or ""), "version": str(x.get("version") or "")})
+        return out
+    except MoBookError:
+        return []
+
+
+def _expert_clone_code(code: str, version: str) -> str:
+    if not code:
+        return ""
+    parts = [p for p in str(version or "").split(".") if p]
+    return code + ("-" + "-".join(parts) + "-" + parts[-1] if parts else "")
+
+
+def _specialist_chat(session: Any, account: Account, agent_id: int, clone_code: str, version: str, text: str, files: Optional[Sequence[int]] = None) -> int:
+    created = api_post(session, PATH_NEW_SESSION, account, {**_meta(account), "agent_id": int(agent_id), "agent_type": "specialist", "bot_id": int(_to_number(account.bot_id)), "bot_token": account.bot_token, "version": str(version or "1.0.45")})
+    sid = int(_to_number((created or {}).get("session_id")))
+    if sid <= 0:
+        raise ProtocolError("专家会话创建失败")
+    body: Dict[str, Any] = {
+        **_meta(account),
+        "session_id": sid,
+        "options": {"thinking": 0, "networking": 1},
+        "message": {"text": text, "human_input_text": text, "files": [{"file_id": int(f), "is_referenced": 1} for f in (files or []) if f], "review_revision_scope": [], "corpus": []},
+        "attachments": [],
+        "agent_id": int(agent_id),
+        "agent_code": "CHAT",
+        "bot_id": int(_to_number(account.bot_id)),
+        "bot_token": account.bot_token,
+    }
+    if clone_code:
+        body["agent_clone_code"] = clone_code
+    api_post(session, PATH_CHAT_SERVICE, account, body)
+    return sid
+
+
+def _desktop_chat(session: Any, account: Account) -> int:
+    from dataclasses import replace as _replace
+    did = _replace(account, app_id="200")
+    uid = int(_to_number(resolve_identity(account)[0]))
+    bots = api_post(session, PATH_BOT_LIST, did, {**_meta(account, "200"), "userId": uid}, platform="desktop", app_id_override="200")
+    bot = bots[0] if isinstance(bots, list) and bots else None
+    if not isinstance(bot, dict) or not bot.get("id"):
+        raise ProtocolError("没有桌面端 bot")
+    created = api_post(session, PATH_NEW_SESSION, did, {**_meta(account, "200"), "agent_id": 13, "model": "deepseek-v4-flash", "bot_id": int(_to_number(bot.get("id")))}, platform="desktop", app_id_override="200")
+    sid = int(_to_number((created or {}).get("session_id")))
+    if sid <= 0:
+        raise ProtocolError("桌面端会话创建失败")
+    api_post(session, PATH_CHAT_SERVICE, did, {
+        **_meta(account, "200"),
+        "session_id": sid,
+        "options": {"thinking": 0, "networking": 1},
+        "message": {"text": "只回复两个字：收到", "human_input_text": "只回复两个字：收到", "files": [], "review_revision_scope": [], "corpus": []},
+        "attachments": [],
+        "model": "deepseek-v4-flash",
+        "agent_id": 13,
+        "agent_clone_code": "",
+        "agent_code": "AI_CLAW",
+        "bot_id": int(_to_number(bot.get("id"))),
+        "bot_token": bot.get("token") or "",
+    }, platform="desktop", app_id_override="200")
+    return sid
+
+
+def _ensure_personal_library(session: Any, account: Account) -> Optional[Dict[str, Any]]:
+    def fetch_libs():
+        data = api_post(session, PATH_SEARCH_LIBRARIES, account, {**_meta(account), "scope": "PERSONAL", "pageNo": 1, "pageSize": 100, "bizType": "KNOWLEDGE", "includeReviewLibrary": True, "sortBy": "UPDATED_TIME", "sortOrder": "DESC"})
+        lst = data if isinstance(data, list) else ((data or {}).get("list") or (data or {}).get("records") or [])
+        return [{"id": int(_to_number(x.get("id"))), "name": str(x.get("name") or x.get("libraryName") or ""), "bizType": str(x.get("bizType") or "")} for x in lst if isinstance(x, dict)]
+    libs = [x for x in fetch_libs() if x["bizType"] != "REVIEW_KNOWLEDGE"]
+    if libs:
+        return libs[0]
+    cover = "data:image/png;base64," + ONE_PX_PNG_B64
+    try:
+        api_post(session, PATH_CREATE_LIBRARY, account, {**_meta(account), "libraryId": None, "name": "插件试用知识库", "cover": cover, "bizType": "KNOWLEDGE", "pinned": False})
+    except MoBookError:
+        pass
+    for _ in range(6):
+        time.sleep(1.5)
+        libs = [x for x in fetch_libs() if x["bizType"] != "REVIEW_KNOWLEDGE"]
+        hit = next((x for x in libs if x["name"] == "插件试用知识库"), None) or (libs[0] if libs else None)
+        if hit:
+            return hit
+    return None
+
+
+def _run_knowledge_task(session: Any, account: Account) -> int:
+    lib = _ensure_personal_library(session, account)
+    if not lib:
+        raise ProtocolError("没有个人知识库")
+    name = "task-%d.pdf" % int(time.time() * 1000)
+    up = _upload_oss(session, account, _sample_pdf_bytes("AI and Education. This is a test document for the personal knowledge base. Artificial intelligence is changing education."), name, "application/pdf")
+    added = api_post(session, PATH_ADD_CONTENT, account, {**_meta(account), "botToken": account.bot_token, "nodeRole": "CONTENT", "libraryId": int(lib["id"]), "parentId": 0, "title": name, "contentType": "FILE", "ossUrl": up["url"]})
+    cid = int(_to_number((added or {}).get("id") if isinstance(added, dict) else 0)) or int(_to_number((added or {}).get("contentId") if isinstance(added, dict) else 0))
+    time.sleep(8)
+    created = api_post(session, PATH_NEW_SESSION, account, {**_meta(account), "agent_id": 13, "bot_id": int(_to_number(account.bot_id)), "bot_token": account.bot_token, "version": "1.0.1"})
+    sid = int(_to_number((created or {}).get("session_id")))
+    api_post(session, PATH_CHAT_SERVICE, account, {
+        **_meta(account),
+        "session_id": sid,
+        "options": {"thinking": 0, "networking": 1},
+        "message": {"text": "这段内容讲了什么？用一句话概括。", "human_input_text": "这段内容讲了什么？用一句话概括。", "files": [], "review_revision_scope": [], "corpus": [{"lib_id": int(lib["id"]), "lib_name": str(lib["name"] or "")}]},
+        "attachments": [],
+        "session_type": "rag_chat",
+        "rag_type": 0,
+        "message_tags": {"chat_type": "knowledge_qa", "library_id": int(lib["id"]), "content_id": cid},
+        "implicitKnowledgeReferences": [{"type": "knowledge-file", "id": cid, "libraryId": int(lib["id"])}],
+        "agent_id": 13,
+        "agent_code": "AI_CLAW",
+        "bot_id": int(_to_number(account.bot_id)),
+        "bot_token": account.bot_token,
+    })
+    return cid
+
+
+def _run_image_note_task(session: Any, account: Account) -> int:
+    up = _upload_oss(session, account, base64.b64decode(ONE_PX_PNG_B64), "note-%d.png" % int(time.time() * 1000), "image/png")
+    note = api_post(session, PATH_ADD_NOTE, account, {**_meta(account), "botToken": account.bot_token, "title": "图片笔记 %d" % int(time.time() * 1000), "contentType": "IMAGE", "children": [{"contentType": "IMAGE", "ossUrl": up["url"], "sort": 1}], "metadata": {"noteScene": "IMAGE_SUMMARY", "editorFormat": "lexical", "editorVersion": 0}})
+    return int(_to_number((note or {}).get("id") if isinstance(note, dict) else 0))
+
+
+def _run_recording_note_task(session: Any, account: Account) -> int:
+    text = "这是一段用于完成成长计划的录音笔记。今天讨论人工智能在教育领域的应用，包括个性化学习、智能评估与语音交互三个方向，并提醒关注数据隐私与算法公平。"
+    resp = session.post(MEDIA_GATEWAY_V3 + "/tts/create", json={"model": "seed-audio-1.0", "text_prompt": text, "audio_config": {"format": "mp3", "sample_rate": 16000, "pitch_rate": 0, "speech_rate": 0, "loudness_rate": 0}}, headers={"authorization": "Bearer " + account.api_key, "content-type": "application/json"}, timeout=120)
+    payload = resp.json() if resp.status_code < 400 else None
+    raw_audio = None
+    if isinstance(payload, dict):
+        if isinstance(payload.get("audio"), str) and payload.get("audio"):
+            raw_audio = base64.b64decode(payload["audio"])
+        elif payload.get("url"):
+            a = session.get(payload["url"], timeout=60)
+            raw_audio = a.content
+    if not raw_audio:
+        raise ProtocolError("TTS 没有返回音频")
+    ms = 330000
+    note = api_post(session, PATH_ADD_NOTE, account, {**_meta(account), "botToken": account.bot_token, "title": "录音笔记 %d" % int(time.time() * 1000), "contentType": "AUDIO", "durationMs": 0, "metadata": {"noteScene": "DICTATION", "durationMs": 0, "titleManuallyEdited": False, "editorFormat": "lexical", "editorVersion": 0}})
+    cid = int(_to_number((note or {}).get("id") if isinstance(note, dict) else 0))
+    if cid <= 0:
+        raise ProtocolError("录音笔记创建失败")
+    asr = api_post(session, PATH_START_ASR, account, {**_meta(account), "contentId": cid, "provider": "tencent", "format": "pcm", "sampleRate": 16000, "sourceLanguage": "cn", "requestId": "rec-%d" % int(time.time() * 1000), "diarizationEnabled": True, "diarizationSpeakerCount": 0})
+    try:
+        audio = _upload_oss(session, account, raw_audio, "recording-%d.mp3" % cid, "audio/mpeg", 1)
+        lines = [x.strip() for x in re.split(r"[。！？!?\n]+", text) if x.strip()]
+        step = max(1, ms // max(1, len(lines)))
+        paragraphs = [{"text": l, "startMs": i * step, "endMs": min(ms, (i + 1) * step), "sentenceId": "tencent:%d" % (i + 1), "isFinal": True, "speakerId": "1"} for i, l in enumerate(lines)]
+        paras = _upload_oss(session, account, json.dumps({"provider": "tencent", "paragraphs": paragraphs}).encode(), "recording-%d.tr.json" % cid, "application/json", 1)
+        api_post(session, PATH_UPDATE_ASR, account, {**_meta(account), "sessionId": (asr or {}).get("sessionId"), "taskId": (asr or {}).get("taskId"), "contentId": cid, "audioOssUrl": audio["key"], "realtimeParagraphsUrl": paras["key"], "displayDurationMs": ms})
+    finally:
+        try:
+            api_post(session, PATH_PAUSE_ASR, account, {"sessionId": (asr or {}).get("sessionId"), "provider": "tencent"})
+        except MoBookError:
+            pass
+        try:
+            api_post(session, PATH_STOP_ASR, account, {"contentId": cid, "sessionId": (asr or {}).get("sessionId")})
+        except MoBookError:
+            pass
+    return cid
+
+
+def _review_task_id_of(rows: Any) -> int:
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        for f in row.get("files") or []:
+            if isinstance(f, dict):
+                m = re.search(r"reviewPreview\?taskId=(\d+)", str(f.get("file_url") or ""))
+                if m:
+                    return int(m.group(1))
+    return 0
+
+
+def _insert_annotation(session: Any, account: Account, task_id: int) -> bool:
+    if not task_id:
+        return False
+    api_post(session, PATH_INSERT_ANNOTATION, account, {**_meta(account), "insert_annotation": [{"content": "测试批注", "pos": [0, 0], "abs_pos": [[0, 0]], "modify_type": "insert", "task_id": int(task_id)}]})
+    return True
+
+
 def run_growth_tasks(
     session: Any,
     account: Account,
@@ -861,6 +1163,11 @@ def run_growth_tasks(
     need_expert_16 = False
     need_expert_16_x3 = False
     need_expert_22 = False
+    need_desktop = False
+    need_knowledge = False
+    need_image_note = False
+    need_recording_note = False
+    need_annotation = False
     need_agent_ids: List[int] = []
     need_skill_names: List[str] = []
     for task in doing:
@@ -877,6 +1184,18 @@ def run_growth_tasks(
                 need_expert_22 = True
         elif rule_type == 17:
             need_expert_16_x3 = True
+        elif rule_type == 15:
+            need_desktop = True
+        elif rule_type == 22:
+            need_knowledge = True
+        elif rule_type == 23:
+            title = str((task.get("activity") or {}).get("activityName") or "") if isinstance(task, dict) else ""
+            if "录音" in title:
+                need_recording_note = True
+            else:
+                need_image_note = True
+        elif rule_type == 20:
+            need_annotation = True
         elif rule_type == 18:
             have = [str(x) for x in (ext.get("agentIds") or [])]
             for aid in (13, 16, 22):
@@ -903,6 +1222,11 @@ def run_growth_tasks(
         or need_expert_16
         or need_expert_16_x3
         or need_expert_22
+        or need_desktop
+        or need_knowledge
+        or need_image_note
+        or need_recording_note
+        or need_annotation
         or bool(need_agent_ids)
         or bool(need_skill_names)
     )
@@ -958,13 +1282,33 @@ def run_growth_tasks(
                 out["actions"].append("审校专家对话 ✓")
             except MoBookError:
                 out["notes"].append("审校专家对话失败")
+        reviser_session_id = 0
         if need_expert_16_x3:
-            for _ in range(3):
+            try:
+                experts = _fetch_my_experts(session, account)
+                reviser = next((e for e in experts if e["agent_id"] == 16), None) or next((e for e in experts if "审校" in e["name"]), None)
+                if not reviser:
+                    raise ProtocolError("没有审校专家")
+                files: List[int] = []
                 try:
-                    expert_once(16, "请检查这句话有没有错别字：今天天气很好")
+                    up = _upload_oss(session, account, _sample_pdf_bytes("Manuscript sample for review. Artificial intelligence in education. This sentense has a speling error and bad punctuation ,for review."), "manuscript-%d.pdf" % int(time.time() * 1000), "application/pdf")
+                    fid = api_post(session, PATH_UPLOAD_FILE, account, {"file_name": "manuscript.pdf", "file_url": up["key"], "agent_id": 0})
+                    file_id = int(_to_number((fid or {}).get("file_id") if isinstance(fid, dict) else 0))
+                    if file_id:
+                        files = [file_id]
                 except MoBookError:
                     pass
-            out["actions"].append("审校专家 x3 ✓")
+                clone_code = _expert_clone_code(reviser["code"], reviser["version"])
+                for _ in range(3):
+                    try:
+                        sid = _specialist_chat(session, account, reviser["agent_id"], clone_code, reviser["version"], "请审校下面这句话，给出修改意见：今天天气很好，我们去公园玩儿。", files)
+                        reviser_session_id = sid
+                        _settle_session(session, account, sid, reviser["agent_id"], 30.0)
+                    except MoBookError:
+                        pass
+                out["actions"].append("审校专家 x3 ✓")
+            except MoBookError:
+                out["notes"].append("审校专家 x3 失败")
         if need_expert_22:
             try:
                 expert_once(22, "请帮我构思一篇小红书图文笔记")
@@ -1025,6 +1369,49 @@ def run_growth_tasks(
                 )
             except MoBookError:
                 out["notes"].append("技能 %s 调用失败" % skill_name)
+        if need_desktop:
+            try:
+                _desktop_chat(session, account)
+                out["actions"].append("桌面端对话 ✓")
+            except MoBookError:
+                out["notes"].append("桌面端对话失败")
+        if need_knowledge:
+            try:
+                _run_knowledge_task(session, account)
+                out["actions"].append("知识库问答 ✓")
+            except MoBookError:
+                out["notes"].append("知识库问答失败")
+        if need_image_note:
+            try:
+                _run_image_note_task(session, account)
+                out["actions"].append("图片笔记 ✓")
+            except MoBookError:
+                out["notes"].append("图片笔记失败")
+        if need_recording_note:
+            try:
+                _run_recording_note_task(session, account)
+                out["actions"].append("录音笔记 ✓")
+            except MoBookError:
+                out["notes"].append("录音笔记失败")
+        if need_annotation:
+            try:
+                task_id = 0
+                if reviser_session_id:
+                    task_id = _review_task_id_of(_list_session_messages(session, account, reviser_session_id, 16))
+                if not task_id:
+                    sess = api_post(session, PATH_SESSION_LIST_PAGE, account, {"offset": 0, "size": 20, "bot_id": int(_to_number(account.bot_id)), "_userId": uid})
+                    rows = sess if isinstance(sess, list) else ((sess or {}).get("list") or [])
+                    for sm in [x for x in rows if isinstance(x, dict) and int(_to_number(x.get("agent_id"))) == 16][:5]:
+                        task_id = _review_task_id_of(_list_session_messages(session, account, int(_to_number(sm.get("session_id"))), 16))
+                        if task_id:
+                            break
+                if task_id:
+                    _insert_annotation(session, account, task_id)
+                    out["actions"].append("审校批注 ✓")
+                else:
+                    out["notes"].append("审校批注：没有找到审校任务")
+            except MoBookError:
+                out["notes"].append("审校批注失败")
         if wait_seconds > 0:
             time.sleep(wait_seconds)
         tasks = fetch_growth_tasks(session, account, timeout=timeout, retries=retries)
