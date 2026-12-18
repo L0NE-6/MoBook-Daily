@@ -591,3 +591,127 @@ class ReportAndCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GrowthTaskTests(unittest.TestCase):
+    def _account(self):
+        return md.Account(
+            token=JWT,
+            note="主号",
+            bot_id="122478",
+            bot_token="bot-token-xyz",
+        )
+
+    def test_growth_task_start_chat_claim_and_active_reward(self):
+        state = {"status": 0, "task_id": None, "redeemed": False, "chats": 0}
+
+        def task_list(url, body):
+            return FakeResponse(
+                200,
+                {
+                    "code": 0,
+                    "data": [
+                        {
+                            "activity": {"activityId": 19, "activityName": "设置定时任务"},
+                            "activityRule": {
+                                "ruleType": 14,
+                                "condition": {"productName": "定时任务"},
+                                "benefit": {"point": 300},
+                            },
+                            "userTaskRecord": {
+                                "id": state["task_id"],
+                                "status": state["status"],
+                                "ext": {"point": 300},
+                            },
+                        }
+                    ],
+                },
+            )
+
+        def add_task(url, body):
+            state["status"] = 1
+            state["task_id"] = 118013
+            return FakeResponse(200, {"code": 0, "data": {"id": 118013}})
+
+        def chat_service(url, body):
+            state["chats"] += 1
+            state["status"] = 2
+            return FakeResponse(200, {"code": 0, "data": {"session_id": 913195}})
+
+        def earn(url, body):
+            state["status"] = 3
+            return FakeResponse(200, {"code": 0, "data": {}})
+
+        def redeem(url, body):
+            state["redeemed"] = True
+            return FakeResponse(200, {"code": 0, "data": {}})
+
+        routes = {
+            md.PATH_CHECKIN_ACTIVITY: FakeResponse(200, activity_payload(1, 1, 1000)),
+            md.PATH_POINT_ACCOUNT: FakeResponse(200, balance_payload(9996)),
+            md.PATH_TASK_LIST: task_list,
+            md.PATH_ADD_TASK: add_task,
+            md.PATH_SESSION_LIST_PAGE: FakeResponse(200, {"code": 0, "data": [{"session_id": 913195}]}),
+            md.PATH_USER_BY_ID: FakeResponse(200, {"code": 0, "data": {"name": "tester"}}),
+            md.PATH_CHAT_SERVICE: chat_service,
+            md.PATH_EARN_TASK: earn,
+            md.PATH_ACTIVE_STAT: FakeResponse(
+                200, {"code": 0, "data": {"userActiveStat": {"id": 122704}}}
+            ),
+            md.PATH_ACTIVE_REWARDS: FakeResponse(
+                200, {"code": 0, "data": [{"id": 368092, "status": 1}]}
+            ),
+            md.PATH_REDEEM_ACTIVE: redeem,
+        }
+        session = FakeSession(routes)
+        with mock.patch.dict(os.environ, {"MOBOOK_TASK_WAIT": "0"}):
+            result = md.run_account(session, self._account())
+        self.assertEqual("claimed", result.outcome)
+        self.assertTrue(result.ok)
+        self.assertIn("任务中心领取 1 项 +300 墨滴", result.message)
+        self.assertIn("开始任务 1 项", result.message)
+        self.assertEqual(1, result.growth["claimed"])
+        self.assertEqual(300, result.growth["credit"])
+        self.assertEqual(1, result.growth["active"])
+        self.assertEqual(1, state["chats"])
+        self.assertTrue(state["redeemed"])
+        self.assertIn(md.PATH_ADD_TASK, session.paths())
+        self.assertIn(md.PATH_EARN_TASK, session.paths())
+        self.assertIn(md.PATH_CHAT_SERVICE, session.paths())
+        self.assertIn(md.PATH_REDEEM_ACTIVE, session.paths())
+
+    def test_growth_skipped_without_bot_token(self):
+        session = make_session([FakeResponse(200, activity_payload(1, 1, 1000))])
+        result = md.run_account(session, md.Account(token=JWT))
+        self.assertEqual("already", result.outcome)
+        self.assertIsNone(result.growth)
+        self.assertEqual(
+            [md.PATH_CHECKIN_ACTIVITY, md.PATH_POINT_ACCOUNT], session.paths()
+        )
+
+    def test_growth_no_actions_keeps_already(self):
+        session = FakeSession(
+            {
+                md.PATH_CHECKIN_ACTIVITY: FakeResponse(200, activity_payload(1, 1, 1000)),
+                md.PATH_POINT_ACCOUNT: FakeResponse(200, balance_payload(9996)),
+                md.PATH_TASK_LIST: FakeResponse(
+                    200,
+                    {
+                        "code": 0,
+                        "data": [
+                            {
+                                "activity": {"activityId": 19},
+                                "activityRule": {"ruleType": 14, "benefit": {"point": 300}},
+                                "userTaskRecord": {"id": 1, "status": 3, "ext": {"point": 300}},
+                            }
+                        ],
+                    },
+                ),
+                md.PATH_ACTIVE_STAT: FakeResponse(200, {"code": 0, "data": {}}),
+            }
+        )
+        with mock.patch.dict(os.environ, {"MOBOOK_TASK_WAIT": "0"}):
+            result = md.run_account(session, self._account())
+        self.assertEqual("already", result.outcome)
+        self.assertEqual(0, result.growth["claimed"])
+        self.assertIn("今日已签到", result.message)

@@ -41,6 +41,68 @@ PATH_CHECKIN_ACTIVITY = "/activity/getUserCheckinActivity"
 PATH_DAILY_CHECKIN = "/activity/dailyCheckin"
 PATH_POINT_ACCOUNT = "/point/getUserPointAccount"
 
+# 成长计划任务（mobook.me/growth-center）
+PATH_TASK_LIST = "/activity/queryUserTaskList"
+PATH_ADD_TASK = "/activity/addUserTask"
+PATH_EARN_TASK = "/activity/earnUserTaskPoint"
+PATH_SESSION_LIST_PAGE = "/chat/session_list_page"
+PATH_NEW_SESSION = "/chat/new_session"
+PATH_CHAT_SERVICE = "/chat/chat_service"
+PATH_TRADE_CREATE = "/trade/order/create"
+PATH_MY_SKILLS = "/skill-market/v1/public/get_my_skills"
+PATH_USER_BY_ID = "/user/getUserById"
+PATH_ACTIVE_STAT = "/activity/queryUserActiveStat"
+PATH_ACTIVE_REWARDS = "/activity/queryUserActiveRewardList"
+PATH_REDEEM_ACTIVE = "/activity/redeemUserActiveReward"
+
+# 技能/数字专家安装所需的 productId（来自技能市场列表）
+GROWTH_SKILL_PRODUCTS = {
+    "[WORD]参考文献（页下注/文末）核查": {
+        "product_id": 1461,
+        "skill_id": 4739,
+        "skill_code": "reference-word-reviser",
+    },
+    "[PDF]参考文献（页下注/文末）核查（PDF版）": {
+        "product_id": 3382,
+        "skill_id": 4740,
+        "skill_code": "reference-pdf-reviser",
+    },
+    "对校（PDF文档比对）": {
+        "product_id": 1260,
+        "skill_id": 4769,
+        "skill_code": "pdf-compare-unified",
+    },
+    "选题报告 AI生成": {
+        "product_id": 1432,
+        "skill_id": 4767,
+        "skill_code": "book-proposal",
+    },
+}
+
+GROWTH_EXPERT_PRODUCTS = {
+    13: {"product_id": 0, "clone_code": "", "agent_code": "AI_CLAW"},
+    16: {
+        "product_id": 1653,
+        "clone_code": "reviser-expert-1-0-45-1",
+        "agent_code": "CHAT",
+    },
+    22: {
+        "product_id": 3366,
+        "clone_code": "book-xiaohongshu-promo-3-1-1-1",
+        "agent_code": "CHAT",
+    },
+    35: {
+        "product_id": 3396,
+        "clone_code": "reviserchief-expert-1-0-1-1",
+        "agent_code": "CHAT",
+    },
+    33: {
+        "product_id": 3393,
+        "clone_code": "digital-content-expert-1-2-0-1",
+        "agent_code": "CHAT",
+    },
+}
+
 MODE_RUN = "run"
 MODE_QUERY = "query"
 MODE_DRY_RUN = "dry_run"
@@ -77,6 +139,8 @@ class Account:
     domain_id: str = ""
     org_id: str = ""
     source: str = ""
+    bot_id: str = ""
+    bot_token: str = ""
 
 
 @dataclass
@@ -114,6 +178,7 @@ class AccountResult:
     total_points_after: Optional[float] = None
     balance: Optional[float] = None
     balance_error: str = ""
+    growth: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -150,6 +215,7 @@ class AccountResult:
             else None,
             "balance": self.balance,
             "balanceError": self.balance_error or None,
+            "growth": self.growth,
         }
 
 
@@ -240,6 +306,20 @@ def _account_from_mapping(obj: Dict[str, Any], source: str) -> Account:
                     token = value.strip()
                     break
     note = str(obj.get("name") or obj.get("note") or obj.get("userId") or "").strip()
+    bot_id = obj.get("botId")
+    if bot_id in (None, ""):
+        bot_id = obj.get("bot_id")
+    bot_token = obj.get("botToken")
+    if not isinstance(bot_token, str) or not bot_token.strip():
+        bot_token = obj.get("bot_token")
+    if not isinstance(bot_token, str) or not bot_token.strip():
+        plugin_auth = obj.get("pluginAuth")
+        if isinstance(plugin_auth, dict):
+            meta = plugin_auth.get("metadata")
+            if isinstance(meta, dict):
+                bot_token = meta.get("botToken") or bot_token
+                if bot_id in (None, ""):
+                    bot_id = meta.get("botId")
     return Account(
         token=token,
         note=note,
@@ -248,6 +328,8 @@ def _account_from_mapping(obj: Dict[str, Any], source: str) -> Account:
         domain_id=str(obj.get("domainId") or "").strip(),
         org_id=str(obj.get("orgId") or "").strip(),
         source=source,
+        bot_id="" if bot_id is None else str(bot_id).strip(),
+        bot_token=bot_token.strip() if isinstance(bot_token, str) else "",
     )
 
 
@@ -500,6 +582,563 @@ def fetch_point_balance(
 
 
 # ---------------------------------------------------------------------------
+# 成长计划任务（专家对话 / 技能使用 / 定时任务 / 领取墨滴 / 活跃奖励）
+# ---------------------------------------------------------------------------
+
+
+def _growth_condition(task: Dict[str, Any]) -> Dict[str, Any]:
+    rule = task.get("activityRule") if isinstance(task, dict) else None
+    rule = rule if isinstance(rule, dict) else {}
+    cond = rule.get("condition")
+    if isinstance(cond, dict):
+        return cond
+    raw = rule.get("conditionJson")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+def _growth_rule_type(task: Dict[str, Any]) -> int:
+    rule = task.get("activityRule") if isinstance(task, dict) else None
+    if not isinstance(rule, dict):
+        return 0
+    return int(_to_number(rule.get("ruleType")))
+
+
+def _growth_status(task: Dict[str, Any]) -> int:
+    rec = task.get("userTaskRecord") if isinstance(task, dict) else None
+    if not isinstance(rec, dict):
+        return 0
+    return int(_to_number(rec.get("status")))
+
+
+def _growth_ext(task: Dict[str, Any]) -> Dict[str, Any]:
+    rec = task.get("userTaskRecord") if isinstance(task, dict) else None
+    if not isinstance(rec, dict):
+        return {}
+    ext = rec.get("ext")
+    return ext if isinstance(ext, dict) else {}
+
+
+def _growth_uid(account: Account) -> int:
+    user_id, _, _, _ = resolve_identity(account)
+    try:
+        return int(user_id)
+    except ValueError as exc:
+        raise ProtocolError("userId 不是数字：%s" % user_id) from exc
+
+
+def fetch_growth_tasks(
+    session: Any,
+    account: Account,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> List[Dict[str, Any]]:
+    data = api_post(
+        session,
+        PATH_TASK_LIST,
+        account,
+        {"userId": _growth_uid(account), "platform": "web"},
+        timeout=timeout,
+        retries=retries,
+    )
+    if not isinstance(data, list):
+        return []
+    return [t for t in data if isinstance(t, dict)]
+
+
+def ensure_growth_chat_session(
+    session: Any,
+    account: Account,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> int:
+    uid = _growth_uid(account)
+    bot_id = int(_to_number(account.bot_id))
+    try:
+        data = api_post(
+            session,
+            PATH_SESSION_LIST_PAGE,
+            account,
+            {"offset": 0, "size": 1, "bot_id": bot_id, "_userId": uid},
+            timeout=timeout,
+            retries=retries,
+        )
+        if isinstance(data, list) and data:
+            sid = int(_to_number(data[0].get("session_id")))
+            if sid > 0:
+                return sid
+    except MoBookError:
+        pass
+    try:
+        data = api_post(
+            session,
+            PATH_NEW_SESSION,
+            account,
+            {
+                "agent_id": 13,
+                "agent_type": "mobook",
+                "bot_id": bot_id,
+                "bot_token": account.bot_token,
+                "_userId": uid,
+            },
+            timeout=timeout,
+            retries=retries,
+        )
+        if isinstance(data, dict):
+            sid = int(_to_number(data.get("session_id")))
+            if sid > 0:
+                return sid
+    except MoBookError:
+        pass
+    return 0
+
+
+def send_growth_chat(
+    session: Any,
+    account: Account,
+    session_id: int,
+    *,
+    agent_id: int = 13,
+    agent_code: str = "AI_CLAW",
+    clone_code: str = "",
+    skills: Optional[List[Dict[str, Any]]] = None,
+    text: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> Any:
+    uid = _growth_uid(account)
+    message: Dict[str, Any] = {
+        "text": text,
+        "human_input_text": text,
+        "files": [],
+        "review_revision_scope": [],
+        "corpus": [],
+    }
+    if skills:
+        message["skills_scope"] = skills
+    body = {
+        "session_id": int(session_id or 0),
+        "options": {"thinking": 0, "networking": 1},
+        "message": message,
+        "attachments": [],
+        "agent_id": int(agent_id),
+        "agent_clone_code": clone_code,
+        "agent_code": agent_code,
+        "bot_id": int(_to_number(account.bot_id)),
+        "bot_token": account.bot_token,
+        "_userId": uid,
+    }
+    return api_post(
+        session, PATH_CHAT_SERVICE, account, body, timeout=timeout, retries=retries
+    )
+
+
+def get_growth_user_name(
+    session: Any,
+    account: Account,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> str:
+    try:
+        data = api_post(
+            session,
+            PATH_USER_BY_ID,
+            account,
+            {"_userId": _growth_uid(account)},
+            timeout=timeout,
+            retries=retries,
+        )
+        if isinstance(data, dict):
+            return str(data.get("name") or "").strip()
+    except MoBookError:
+        pass
+    return ""
+
+
+def install_growth_product(
+    session: Any,
+    account: Account,
+    product_id: int,
+    user_name: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> bool:
+    if not product_id:
+        return True
+    try:
+        api_post(
+            session,
+            PATH_TRADE_CREATE,
+            account,
+            {
+                "botToken": account.bot_token,
+                "userName": user_name or "",
+                "productId": int(product_id),
+                "operationType": "install",
+                "agentId": 13,
+                "_userId": _growth_uid(account),
+            },
+            timeout=timeout,
+            retries=retries,
+        )
+        return True
+    except MoBookError:
+        return False
+
+
+def run_growth_tasks(
+    session: Any,
+    account: Account,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+    wait_seconds: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """成长计划：开始任务 → 专家/技能/定时任务 → 领取墨滴 + 活跃奖励。
+
+    需要账号 JSON 里的 botId / botToken 才能调用会话与安装接口；
+    缺少时返回 None（保持纯签到流程）。
+    """
+    if not account.bot_token or not account.bot_id:
+        return None
+    if wait_seconds is None:
+        try:
+            wait_seconds = float(os.environ.get("MOBOOK_TASK_WAIT", "2.5"))
+        except ValueError:
+            wait_seconds = 2.5
+    out: Dict[str, Any] = {
+        "started": 0,
+        "claimed": 0,
+        "credit": 0.0,
+        "actions": [],
+        "active": 0,
+        "notes": [],
+        "total": 0,
+        "tasks": [],
+    }
+    uid = _growth_uid(account)
+    tasks = fetch_growth_tasks(session, account, timeout=timeout, retries=retries)
+    out["total"] = len(tasks)
+    if not tasks:
+        return out
+
+    # 1) 开始未开始的任务（进度从开始后计算）
+    for task in tasks:
+        if _growth_status(task) != 0:
+            continue
+        activity = task.get("activity") if isinstance(task, dict) else None
+        activity_id = int(_to_number(activity.get("activityId"))) if isinstance(activity, dict) else 0
+        if activity_id <= 0:
+            continue
+        try:
+            api_post(
+                session,
+                PATH_ADD_TASK,
+                account,
+                {"userId": uid, "activityId": activity_id},
+                timeout=timeout,
+                retries=retries,
+            )
+            out["started"] += 1
+        except MoBookError:
+            pass
+    if out["started"]:
+        tasks = fetch_growth_tasks(session, account, timeout=timeout, retries=retries)
+
+    # 2) 按 ruleType / condition 执行可自动化的动作
+    doing = [t for t in tasks if _growth_status(t) == 1]
+    need_cron = False
+    need_expert_16 = False
+    need_expert_16_x3 = False
+    need_expert_22 = False
+    need_agent_ids: List[int] = []
+    need_skill_names: List[str] = []
+    for task in doing:
+        rule_type = _growth_rule_type(task)
+        condition = _growth_condition(task)
+        ext = _growth_ext(task)
+        if rule_type == 14:
+            need_cron = True
+        elif rule_type == 12:
+            agent_id = int(_to_number(condition.get("agentId")))
+            if agent_id == 16:
+                need_expert_16 = True
+            elif agent_id == 22:
+                need_expert_22 = True
+        elif rule_type == 17:
+            need_expert_16_x3 = True
+        elif rule_type == 18:
+            have = [str(x) for x in (ext.get("agentIds") or [])]
+            for aid in (13, 16, 22):
+                if str(aid) not in have:
+                    need_agent_ids.append(aid)
+        elif rule_type == 19:
+            have = [str(x) for x in (ext.get("skillNames") or [])]
+            for name in (
+                "对校（PDF文档比对）",
+                "[WORD]参考文献（页下注/文末）核查",
+                "选题报告 AI生成",
+            ):
+                if name not in have:
+                    need_skill_names.append(name)
+        elif rule_type == 13:
+            skill_name = str(
+                condition.get("skillName") or condition.get("productName") or ""
+            ).strip()
+            if skill_name:
+                need_skill_names.append(skill_name)
+
+    need_actions = (
+        need_cron
+        or need_expert_16
+        or need_expert_16_x3
+        or need_expert_22
+        or bool(need_agent_ids)
+        or bool(need_skill_names)
+    )
+    if need_actions:
+        session_id = ensure_growth_chat_session(
+            session, account, timeout=timeout, retries=retries
+        )
+        user_name = get_growth_user_name(
+            session, account, timeout=timeout, retries=retries
+        )
+
+        def expert_once(agent_id: int, text: str) -> None:
+            spec = GROWTH_EXPERT_PRODUCTS.get(agent_id) or {}
+            if spec.get("product_id"):
+                install_growth_product(
+                    session,
+                    account,
+                    int(spec["product_id"]),
+                    user_name,
+                    timeout=timeout,
+                    retries=retries,
+                )
+            send_growth_chat(
+                session,
+                account,
+                session_id,
+                agent_id=agent_id,
+                agent_code=spec.get("agent_code") or "CHAT",
+                clone_code=spec.get("clone_code") or "",
+                text=text,
+                timeout=timeout,
+                retries=retries,
+            )
+
+        if need_cron:
+            try:
+                send_growth_chat(
+                    session,
+                    account,
+                    session_id,
+                    agent_id=13,
+                    agent_code="AI_CLAW",
+                    text="设置一个定时任务，每天 9:00 告诉我今日新闻",
+                    timeout=timeout,
+                    retries=retries,
+                )
+                out["actions"].append("定时任务指令 ✓")
+            except MoBookError:
+                out["notes"].append("定时任务指令失败")
+        if need_expert_16:
+            try:
+                expert_once(16, "请检查这句话有没有错别字：今天天气很好")
+                out["actions"].append("审校专家对话 ✓")
+            except MoBookError:
+                out["notes"].append("审校专家对话失败")
+        if need_expert_16_x3:
+            for _ in range(3):
+                try:
+                    expert_once(16, "请检查这句话有没有错别字：今天天气很好")
+                except MoBookError:
+                    pass
+            out["actions"].append("审校专家 x3 ✓")
+        if need_expert_22:
+            try:
+                expert_once(22, "请帮我构思一篇小红书图文笔记")
+                out["actions"].append("小红书专家对话 ✓")
+            except MoBookError:
+                out["notes"].append("小红书专家对话失败")
+        for agent_id in need_agent_ids:
+            try:
+                if agent_id in (16, 22):
+                    expert_once(agent_id, "请用一句话介绍你自己")
+                else:
+                    spec = GROWTH_EXPERT_PRODUCTS.get(agent_id) or {}
+                    send_growth_chat(
+                        session,
+                        account,
+                        session_id,
+                        agent_id=agent_id,
+                        agent_code=spec.get("agent_code") or "CHAT",
+                        clone_code=spec.get("clone_code") or "",
+                        text="请用一句话介绍你自己",
+                        timeout=timeout,
+                        retries=retries,
+                    )
+            except MoBookError:
+                pass
+        for skill_name in dict.fromkeys(need_skill_names):
+            spec = GROWTH_SKILL_PRODUCTS.get(skill_name)
+            if not spec:
+                out["notes"].append("未收录技能：%s" % skill_name)
+                continue
+            try:
+                install_growth_product(
+                    session,
+                    account,
+                    int(spec["product_id"]),
+                    user_name,
+                    timeout=timeout,
+                    retries=retries,
+                )
+                send_growth_chat(
+                    session,
+                    account,
+                    session_id,
+                    skills=[
+                        {
+                            "addChat": True,
+                            "url": "",
+                            "name": skill_name,
+                            "shortName": skill_name,
+                            "bizType": "skill",
+                            "skillCode": spec["skill_code"],
+                            "skillId": spec["skill_id"],
+                        }
+                    ],
+                    text="请说明这个技能的用法",
+                    timeout=timeout,
+                    retries=retries,
+                )
+            except MoBookError:
+                out["notes"].append("技能 %s 调用失败" % skill_name)
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        tasks = fetch_growth_tasks(session, account, timeout=timeout, retries=retries)
+
+    # 3) 领取已完成（status=2）的任务墨滴并回读
+    for task in tasks:
+        if _growth_status(task) != 2:
+            continue
+        activity = task.get("activity") if isinstance(task, dict) else None
+        rec = task.get("userTaskRecord") if isinstance(task, dict) else None
+        activity_id = int(_to_number(activity.get("activityId"))) if isinstance(activity, dict) else 0
+        user_task_id = int(_to_number(rec.get("id"))) if isinstance(rec, dict) else 0
+        if activity_id <= 0 or user_task_id <= 0:
+            continue
+        try:
+            api_post(
+                session,
+                PATH_EARN_TASK,
+                account,
+                {
+                    "userId": uid,
+                    "userTaskId": user_task_id,
+                    "activityId": activity_id,
+                },
+                timeout=timeout,
+                retries=retries,
+            )
+            out["claimed"] += 1
+            point = _to_number(_growth_ext(task).get("point"))
+            if point <= 0:
+                rule = task.get("activityRule")
+                if isinstance(rule, dict):
+                    benefit = rule.get("benefit")
+                    if isinstance(benefit, dict):
+                        point = _to_number(benefit.get("point"))
+            if point > 0:
+                out["credit"] += point
+        except MoBookError:
+            out["notes"].append("任务 %s 领取失败" % activity_id)
+
+    # 4) 活跃奖励（7/14/28 天档位）可领即领
+    try:
+        stat = api_post(
+            session,
+            PATH_ACTIVE_STAT,
+            account,
+            {"userId": uid},
+            timeout=timeout,
+            retries=retries,
+        )
+        stat_id = 0
+        if isinstance(stat, dict):
+            node = stat.get("userActiveStat")
+            if isinstance(node, dict):
+                stat_id = int(_to_number(node.get("id")))
+        if stat_id > 0:
+            rewards = api_post(
+                session,
+                PATH_ACTIVE_REWARDS,
+                account,
+                {"userActiveStatId": stat_id},
+                timeout=timeout,
+                retries=retries,
+            )
+            for reward in rewards if isinstance(rewards, list) else []:
+                if not isinstance(reward, dict) or int(_to_number(reward.get("status"))) != 1:
+                    continue
+                try:
+                    api_post(
+                        session,
+                        PATH_REDEEM_ACTIVE,
+                        account,
+                        {
+                            "userActiveStatId": stat_id,
+                            "userActiveRewardId": int(_to_number(reward.get("id"))),
+                        },
+                        timeout=timeout,
+                        retries=retries,
+                    )
+                    out["active"] += 1
+                except MoBookError:
+                    pass
+    except MoBookError:
+        pass
+    out["credit"] = round(float(out["credit"]), 2)
+    return out
+
+
+def _merge_growth(result: AccountResult, growth: Optional[Dict[str, Any]]) -> None:
+    if not growth:
+        return
+    result.growth = growth
+    parts: List[str] = []
+    if growth.get("claimed"):
+        parts.append(
+            "任务中心领取 %d 项 +%s 墨滴"
+            % (growth["claimed"], _fmt_num(growth.get("credit", 0)))
+        )
+    if growth.get("started"):
+        parts.append("开始任务 %d 项" % growth["started"])
+    if growth.get("actions"):
+        parts.append("、".join(growth["actions"]))
+    if growth.get("active"):
+        parts.append("活跃奖励 %d 项" % growth["active"])
+    if growth.get("notes"):
+        parts.append("；".join(growth["notes"]))
+    if parts:
+        result.message = (result.message + "；" + "；".join(parts)).strip("；")
+    if growth.get("claimed", 0) > 0 or growth.get("active", 0) > 0:
+        result.outcome = "claimed"
+        result.ok = True
+
+
+# ---------------------------------------------------------------------------
 # 单账号流程与报告
 # ---------------------------------------------------------------------------
 
@@ -568,6 +1207,14 @@ def run_account(
     if info is None:
         result.outcome = "no_activity"
         result.message = "当前没有签到活动（或活动已结束）"
+        if mode == MODE_RUN:
+            try:
+                _merge_growth(
+                    result,
+                    run_growth_tasks(session, account, timeout=timeout, retries=retries),
+                )
+            except MoBookError as exc:
+                result.growth = {"error": redact(exc, [account.token])}
         _try_balance(session, account, result, timeout=timeout, retries=retries)
         return result
 
@@ -580,6 +1227,14 @@ def run_account(
             info.checkin_days,
             _fmt_num(info.total_points),
         )
+        if mode == MODE_RUN:
+            try:
+                _merge_growth(
+                    result,
+                    run_growth_tasks(session, account, timeout=timeout, retries=retries),
+                )
+            except MoBookError as exc:
+                result.growth = {"error": redact(exc, [account.token])}
         _try_balance(session, account, result, timeout=timeout, retries=retries)
         return result
 
@@ -627,6 +1282,14 @@ def run_account(
         result.outcome = "failed"
         result.message = "领取后回读仍未签到（checkinStatus=%d），按失败处理" % after.checkin_status
 
+    if mode == MODE_RUN and result.ok:
+        try:
+            _merge_growth(
+                result,
+                run_growth_tasks(session, account, timeout=timeout, retries=retries),
+            )
+        except MoBookError as exc:
+            result.growth = {"error": redact(exc, [account.token])}
     _try_balance(session, account, result, timeout=timeout, retries=retries)
     return result
 
